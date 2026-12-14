@@ -9,7 +9,7 @@ from django.utils import timezone
 from meethub.comments.models import Comment
 from meethub.comments.forms import CommentForm
 
-from meethub.events.models import Event, Category
+from meethub.events.models import Category, Event, EVENT_VENUE_MAX_LENGTH
 
 User = get_user_model()
 
@@ -36,7 +36,7 @@ class EventListViewTest(TestCase):
                 date='2018-05-18',
                 start_time='12:25:00',
                 end_time='13:25:00',
-                category=category,
+                category=self.category,
                 creator=self.user,
                 capacity=100,
             )
@@ -78,6 +78,73 @@ class EventListViewTest(TestCase):
         self.assertTrue('is_paginated' in resp.context)
         self.assertTrue(resp.context['is_paginated'] == True)
         self.assertTrue(len(resp.context['events']) == 5)
+
+    def test_search_filters_events_by_name(self):
+        Event.objects.create(
+            name='Community Cleanup',
+            details='Help clean the neighborhood',
+            venue='Central Park',
+            date='2018-06-01',
+            start_time='12:25:00',
+            end_time='13:25:00',
+            category=self.category,
+            creator=self.user,
+            capacity=100,
+        )
+        self.client.login(username='iyanu@gmail.com', password='12345')
+
+        response = self.client.get(reverse('events:event-list'), {'search': 'cleanup'})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(list(response.context['events']), [
+            Event.objects.get(name='Community Cleanup'),
+        ])
+
+    def test_category_date_and_venue_filters_can_be_combined(self):
+        category = Category.objects.create(name='Arts', description='Arts events')
+        matching_event = Event.objects.create(
+            name='Community Cleanup',
+            details='Help clean the neighborhood',
+            venue='Central Park',
+            date='2018-06-01',
+            start_time='12:25:00',
+            end_time='13:25:00',
+            category=category,
+            creator=self.user,
+            capacity=100,
+        )
+        self.client.login(username='iyanu@gmail.com', password='12345')
+
+        response = self.client.get(reverse('events:event-list'), {
+            'category': category.pk,
+            'date': '2018-06-01',
+            'venue': 'central',
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(list(response.context['events']), [matching_event])
+
+    def test_pagination_preserves_active_filters(self):
+        self.client.login(username='iyanu@gmail.com', password='12345')
+
+        response = self.client.get(reverse('events:event-list'), {
+            'search': 'Party',
+            'page': 2,
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.context['events']), 5)
+        self.assertEqual(response.context['pagination_querystring'], 'search=Party')
+        self.assertContains(response, 'search=Party')
+        self.assertContains(response, 'page=1')
+
+    def test_invalid_date_filter_displays_validation_error(self):
+        self.client.login(username='iyanu@gmail.com', password='12345')
+
+        response = self.client.get(reverse('events:event-list'), {'date': 'not-a-date'})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Please correct the invalid filter values.')
 
     def test_hide_completed_filters_events_by_date_and_end_time(self):
         now = timezone.make_aware(datetime(2026, 12, 7, 12, 0))
@@ -121,6 +188,41 @@ class EventListViewTest(TestCase):
             {upcoming_today, upcoming_tomorrow},
         )
         self.assertNotIn(completed_today, response.context['events'])
+
+    def test_search_form_preserves_hide_completed_filter(self):
+        now = timezone.make_aware(datetime(2026, 12, 7, 12, 0))
+        category = Category.objects.get(name='Technology')
+        event_data = {
+            'details': 'A test event',
+            'venue': 'Mapo Hall',
+            'category': category,
+            'creator': self.user,
+            'capacity': 100,
+            'start_time': time(9, 0),
+        }
+        completed_event = Event.objects.create(
+            name='Community status event',
+            date=now.date(),
+            end_time=time(11, 0),
+            **event_data,
+        )
+        upcoming_event = Event.objects.create(
+            name='Community status event',
+            date=now.date(),
+            end_time=time(13, 0),
+            **event_data,
+        )
+
+        self.client.login(username=self.user.email, password='12345')
+        with patch('meethub.events.views.timezone.localtime', return_value=now):
+            response = self.client.get(
+                reverse('events:event-list'),
+                {'hide_completed': '1', 'search': 'Community'},
+            )
+
+        self.assertContains(response, '<input type="hidden" name="hide_completed" value="1">')
+        self.assertEqual(list(response.context['events']), [upcoming_event])
+        self.assertNotIn(completed_event, response.context['events'])
 
     def test_hide_completed_control_and_pagination_preserve_filter(self):
         now = timezone.make_aware(datetime(2026, 12, 7, 12, 0))
@@ -352,6 +454,52 @@ class EventCreateViewTest(TestCase):
         self.assertEqual(created_event.details, 'This party is gonna be banging again')
         self.assertEqual(created_event.capacity, 100)
 
+    def test_create_event_accepts_title_at_character_limit(self):
+        self.client.login(email=self.user.email, password='12345')
+        title = 'T' * Event._meta.get_field('name').max_length
+        response = self.client.post(
+            reverse('events:event-create'),
+            data={
+                'name': title,
+                'details': 'A test event',
+                'venue': 'Mapo Hall',
+                'date': '2018-05-18',
+                'start_time': '12:25:00',
+                'end_time': '13:25:00',
+                'category': self.category.pk,
+                'capacity': 100,
+            },
+        )
+
+        created_event = Event.objects.get(name=title)
+        self.assertRedirects(response, created_event.get_absolute_url())
+        self.assertEqual(created_event.creator, self.user)
+
+    def test_create_event_rejects_title_above_limit_with_clear_error(self):
+        self.client.login(email=self.user.email, password='12345')
+        original_count = Event.objects.count()
+        title_limit = Event._meta.get_field('name').max_length
+        response = self.client.post(
+            reverse('events:event-create'),
+            data={
+                'name': 'T' * (title_limit + 1),
+                'details': 'A test event',
+                'venue': 'Mapo Hall',
+                'date': '2018-05-18',
+                'start_time': '12:25:00',
+                'end_time': '13:25:00',
+                'category': self.category.pk,
+                'capacity': 100,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(
+            response,
+            f'Event title cannot exceed {title_limit} characters.',
+        )
+        self.assertEqual(Event.objects.count(), original_count)
+
     def test_create_event_page_displays_required_capacity_field(self):
         self.client.login(email=self.user.email, password='12345')
         response = self.client.get(reverse('events:event-create'))
@@ -448,6 +596,14 @@ class EventUpdateViewTest(TestCase):
         self.assertIsNotNone(response.context['form'])
         self.assertContains(response, 'name="category"')
         self.assertContains(response, 'name="capacity"')
+        self.assertContains(response, 'name="name"')
+        self.assertContains(response, 'maxlength="50"')
+        self.assertContains(response, 'name="venue"')
+        self.assertContains(response, f'maxlength="{EVENT_VENUE_MAX_LENGTH}"')
+        self.assertContains(response, 'name="details"')
+        self.assertContains(response, 'name="date"', html=False)
+        self.assertContains(response, 'name="start_time"', html=False)
+        self.assertContains(response, 'name="end_time"', html=False)
 
     def test_valid_update_event_form_on_can_update_event(self):
         self.client.login(email=self.user.email, password='12345')
@@ -467,6 +623,75 @@ class EventUpdateViewTest(TestCase):
         new_response = self.client.get(self.event.get_absolute_url())
         self.assertEqual(new_response.status_code, 200)
         self.assertEqual(Event.objects.last().details, 'This party is gonna be banging again')
+
+    def test_update_event_accepts_title_at_character_limit(self):
+        self.client.login(email=self.user.email, password='12345')
+        title = 'T' * Event._meta.get_field('name').max_length
+        response = self.client.post(
+            reverse('events:event-update', kwargs={'pk': self.event.pk}),
+            data={
+                'name': title,
+                'details': 'Updated event details',
+                'venue': 'Mapo Hall',
+                'date': '2018-05-18',
+                'start_time': '12:25:00',
+                'end_time': '13:25:00',
+                'category': self.category.pk,
+                'capacity': 100,
+            },
+        )
+
+        self.assertRedirects(response, self.event.get_absolute_url())
+        self.event.refresh_from_db()
+        self.assertEqual(self.event.name, title)
+        self.assertEqual(self.event.creator, self.user)
+
+    def test_update_event_rejects_title_above_limit_with_clear_error(self):
+        self.client.login(email=self.user.email, password='12345')
+        title_limit = Event._meta.get_field('name').max_length
+        response = self.client.post(
+            reverse('events:event-update', kwargs={'pk': self.event.pk}),
+            data={
+                'name': 'T' * (title_limit + 1),
+                'details': 'Updated event details',
+                'venue': 'Mapo Hall',
+                'date': '2018-05-18',
+                'start_time': '12:25:00',
+                'end_time': '13:25:00',
+                'category': self.category.pk,
+                'capacity': 100,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(
+            response,
+            f'Event title cannot exceed {title_limit} characters.',
+        )
+        self.event.refresh_from_db()
+        self.assertEqual(self.event.name, 'Party Outside')
+        self.assertEqual(self.event.creator, self.user)
+
+    def test_update_rejects_end_time_not_after_start_time(self):
+        self.client.login(email=self.user.email, password='12345')
+        response = self.client.post(
+            reverse('events:event-update', kwargs={'pk': self.event.pk}),
+            data={
+                'name': 'Changed event',
+                'details': 'Updated details',
+                'venue': 'Mapo Hall',
+                'date': '2018-05-18',
+                'start_time': '13:25:00',
+                'end_time': '12:25:00',
+                'category': self.category.pk,
+                'capacity': 100,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('end_time', response.context['form'].errors)
+        self.event.refresh_from_db()
+        self.assertEqual(self.event.name, 'Party Outside')
 
     def test_non_creator_cannot_update_event(self):
         self.client.login(email=self.attendee.email, password='56789')
